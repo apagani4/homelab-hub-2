@@ -1,0 +1,20 @@
+services:
+  hub:
+    environment:
+      HUB_DOCKER_URL: http://docker-proxy:2375
+    networks: [default, docker-status]
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy@sha256:2cfd6b651b35e7721f16a1c7920e2892ba1d24f534c66395881e3777b6335774
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      POST: "0"
+      EVENTS: "0"
+      PING: "0"
+      VERSION: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-status]
+networks:
+  docker-status:
+    internal: true

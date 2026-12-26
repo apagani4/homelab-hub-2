@@ -28,31 +28,15 @@ For an AI endpoint, enter a base URL ending in `/v1` and an optional bearer toke
 
 ### Optional Docker status
 
-Use a Docker socket proxy on a dedicated private Docker network shared with the hub. Leave the proxy's port unpublished. For example, create a local Compose override based on the following, and merge it with `docker compose -f compose.yaml -f compose.docker.yaml up -d`:
+Use the included `compose.docker.yaml` override to run a Docker socket proxy on a dedicated private Docker network shared with the hub, leaving the proxy's port unpublished:
 
-```yaml
-services:
-  hub:
-    environment:
-      HUB_DOCKER_URL: http://docker-proxy:2375
-    networks: [default, docker-status]
-  docker-proxy:
-    image: tecnativa/docker-socket-proxy:lts
-    environment:
-      CONTAINERS: "1"
-      POST: "0"
-      EVENTS: "0"
-      PING: "0"
-      VERSION: "0"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks: [docker-status]
-networks:
-  docker-status:
-    internal: true
+```bash
+docker compose -f compose.yaml -f compose.docker.yaml up -d
 ```
 
-Under **Infrastructure → Containers**, add a container check with its name or ID. The view and counts cover monitored containers. The hub reads only container state and health. The upstream `lts` tag is rolling. Pin its digest if you need reproducible deployments. [Docker Socket Proxy upstream configuration](https://github.com/Tecnativa/docker-socket-proxy#grant-or-revoke-access-to-certain-api-sections)
+On Linux/macOS, you can optionally set `COMPOSE_FILE=compose.yaml:compose.docker.yaml` in `.env` so plain `docker compose` commands include the proxy automatically.
+
+Under **Infrastructure → Containers**, add a container check with its name or ID. The view and counts cover monitored containers. The hub reads only container state and health. `compose.docker.yaml` pins the multi-arch proxy image index by digest for reproducible deployments, so `docker compose pull` will not update it automatically; update the digest manually to pull upstream security releases. [Docker Socket Proxy upstream configuration](https://github.com/Tecnativa/docker-socket-proxy#grant-or-revoke-access-to-certain-api-sections)
 
 **Mounting the Docker socket directly gives the mounted process host-root-equivalent access, even with `:ro`.** Give that mount only to the proxy. The proxy's allowed Docker reads can expose sensitive metadata to clients on its network. Keep the network restricted to the two services.
 
