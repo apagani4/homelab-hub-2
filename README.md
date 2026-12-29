@@ -69,4 +69,4 @@ npm --prefix frontend run build
 HUB_DATA=.tmp/data .venv/bin/uvicorn backend.app:create_app --factory --port 8080 --no-access-log
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the observation model and security assumptions. License pending maintainer confirmation.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the observation model and security assumptions. Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)).
