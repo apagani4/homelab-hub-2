@@ -10,6 +10,23 @@ import httpx
 from cryptography.fernet import InvalidToken
 
 
+async def docker_container_list(docker_url):
+    target = f"{docker_url.rstrip('/')}/containers/json"
+    async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False) as client:
+        async with client.stream("GET", target, params={"all": "1"}) as response:
+            if response.status_code != 200:
+                raise httpx.HTTPStatusError("Unexpected Docker proxy status", request=response.request, response=response)
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=16384):
+                body.extend(chunk)
+                if len(body) > 2 * 1024 * 1024:
+                    raise ValueError("Docker container list exceeds 2 MiB")
+    containers = json.loads(body)
+    if not isinstance(containers, list):
+        raise ValueError("Expected a Docker container list")
+    return containers
+
+
 async def probe(kind, config, secret=None, docker_url=None):
     start = time.monotonic()
     detail = {}

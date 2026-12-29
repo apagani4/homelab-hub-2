@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
@@ -25,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
 
 from .agent import metrics
-from .probes import Monitor
+from .probes import Monitor, docker_container_list
 from .store import Store, entry_config, observation
 
 COOKIE = "hub_session"
@@ -136,7 +137,7 @@ def create_app(directory=None, *, polling=True):
     monitor = Monitor(store, lambda: metrics("container" if container else "host", directory if container else "/"))
     secure = os.getenv("HUB_SECURE_COOKIE") == "1"
     attempts = []
-    docker_configured = bool(os.getenv("HUB_DOCKER_URL"))
+    docker_url = os.getenv("HUB_DOCKER_URL")
     task = None
 
     @asynccontextmanager
@@ -151,7 +152,7 @@ def create_app(directory=None, *, polling=True):
                 with suppress(asyncio.CancelledError):
                     await task
 
-    app = FastAPI(title="HomeLab Hub 2", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="HomeLab Hub 2", version="0.1.1", lifespan=lifespan, docs_url=None, redoc_url=None)
 
     @app.middleware("http")
     async def headers(request, call_next):
@@ -261,8 +262,49 @@ def create_app(directory=None, *, polling=True):
 
     @app.get("/api/entries", dependencies=[Depends(admin)])
     async def entries(response: Response):
-        response.headers["X-Hub-Docker-Configured"] = str(docker_configured).lower()
+        response.headers["X-Hub-Docker-Configured"] = str(bool(docker_url)).lower()
         return list_entries()
+
+    @app.get("/api/docker/containers", dependencies=[Depends(admin)])
+    async def docker_containers():
+        if not docker_url:
+            raise HTTPException(503, "Docker socket proxy is not configured")
+        try:
+            containers = await docker_container_list(docker_url)
+        except (TimeoutError, httpx.TimeoutException):
+            raise HTTPException(504, "Docker socket proxy timed out") from None
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(502, f"Docker socket proxy returned HTTP {exc.response.status_code}") from None
+        except (httpx.NetworkError, OSError):
+            raise HTTPException(502, "Docker socket proxy is unreachable") from None
+        except (ValueError, RecursionError, httpx.HTTPError, httpx.InvalidURL):
+            raise HTTPException(502, "Invalid response from the Docker socket proxy") from None
+
+        with store.open() as db:
+            targets = {entry_config(row)["target"] for row in db.execute(
+                "SELECT kind,config FROM entries WHERE kind='docker'"
+            )}
+        result = []
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            container_id = container.get("Id")
+            names = container.get("Names")
+            if not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{12,64}", container_id):
+                continue
+            names = [
+                name.removeprefix("/") for name in names if isinstance(name, str)
+                and IDENTIFIER.fullmatch(name.removeprefix("/"))
+            ] if isinstance(names, list) else []
+            image, state, status = (container.get(key) for key in ("Image", "State", "Status"))
+            if not names or not all(isinstance(value, str) for value in (image, state, status)):
+                continue
+            tracked = any(name in targets for name in names) or any(
+                container_id.startswith(target) for target in targets if re.fullmatch(r"[a-f0-9]{12,64}", target)
+            )
+            result.append({"id": container_id, "name": names[0], "image": image,
+                           "state": state, "status": status, "tracked": tracked})
+        return sorted(result, key=lambda item: item["name"].casefold())
 
     def save(entry_id, body, editing):
         with store.open() as db:

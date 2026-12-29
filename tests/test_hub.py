@@ -279,3 +279,101 @@ def test_health_and_docker_capability(tmp_path, monkeypatch):
         response = client.get("/api/entries")
         assert response.headers["X-Hub-Docker-Configured"] == "true"
         assert "docker-proxy" not in response.text
+
+
+def test_docker_discovery_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.delenv("HUB_DOCKER_URL", raising=False)
+    with TestClient(create_app(tmp_path, polling=False)) as client:
+        setup(client)
+        response = client.get("/api/docker/containers")
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Docker socket proxy is not configured"}
+        assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_docker_discovery_admin_and_allowlist(endpoint, tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_DOCKER_URL", endpoint)
+    with TestClient(create_app(tmp_path, polling=False)) as client:
+        assert client.get("/api/docker/containers").status_code == 401
+        csrf = setup(client)
+        for target in ("running-example", "b" * 12):
+            assert client.post("/api/entries", headers=csrf, json={
+                "kind": "docker", "name": target, "target": target,
+            }).status_code == 201
+        token = secrets.token_hex(32)
+        assert client.put("/api/tokens/external", headers=csrf, json={"token": token}).status_code == 204
+        response = client.get("/api/docker/containers")
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == [
+            {"id": "a" * 64, "name": "running-example", "image": "example/service:latest",
+             "state": "running", "status": "Up 3 hours", "tracked": True},
+            {"id": "b" * 64, "name": "stopped-example", "image": "example/service:stable",
+             "state": "exited", "status": "Exited (0)", "tracked": True},
+        ]
+        client.cookies.clear()
+        assert client.get("/api/docker/containers", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+@pytest.mark.parametrize(("prefix", "message"), [
+    ("/error", "Docker socket proxy returned HTTP 500"),
+    ("/unexpected", "Docker socket proxy returned HTTP 201"),
+    ("/redirect", "Docker socket proxy returned HTTP 302"),
+    ("/malformed", "Invalid response from the Docker socket proxy"),
+])
+def test_docker_discovery_proxy_errors(endpoint, tmp_path, monkeypatch, prefix, message):
+    monkeypatch.setenv("HUB_DOCKER_URL", endpoint + prefix)
+    with TestClient(create_app(tmp_path, polling=False)) as client:
+        setup(client)
+        response = client.get("/api/docker/containers")
+        assert response.status_code == 502
+        assert response.json() == {"detail": message}
+
+
+def test_docker_discovery_unreachable(tmp_path, monkeypatch):
+    with socket.socket() as reserved:
+        reserved.bind(("localhost", 0))
+        monkeypatch.setenv("HUB_DOCKER_URL", f"http://localhost:{reserved.getsockname()[1]}")
+        with TestClient(create_app(tmp_path, polling=False)) as client:
+            setup(client)
+            response = client.get("/api/docker/containers")
+            assert response.status_code == 502
+            assert response.json() == {"detail": "Docker socket proxy is unreachable"}
+
+
+def test_export_with_unusable_temp_dirs(tmp_path, monkeypatch):
+    store = Store(tmp_path / "data")
+    unusable = tmp_path / "not-a-directory"
+    unusable.touch()
+    monkeypatch.setenv("TMPDIR", str(unusable))
+    monkeypatch.setenv("SQLITE_TMPDIR", str(unusable))
+    with store.open() as db:
+        db.execute("INSERT INTO admin VALUES (1,'password-hash')")
+        db.execute("INSERT INTO sessions VALUES ('session-digest','csrf-secret',1)")
+        db.execute("INSERT INTO tokens VALUES ('external','api-token-digest')")
+        db.execute("UPDATE entries SET secret='connector-ciphertext', reading=hex(zeroblob(6000000))")
+
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    backup = store.directory / "export.sqlite"
+    backup.touch(mode=0o600)
+    store.export(backup)
+    assert "PRAGMA temp_store=MEMORY" in statements
+    assert any(statement.startswith("VACUUM INTO ") for statement in statements)
+    with store.open(backup, immutable=True) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0] == 0
+        assert tuple(db.execute("SELECT secret,length(reading) FROM entries").fetchone()) == (None, 12000000)
+        assert db.execute("SELECT password FROM admin").fetchone()[0] == "password-hash"
+    raw_backup = backup.read_bytes()
+    for secret in (b"session-digest", b"csrf-secret", b"api-token-digest", b"connector-ciphertext"):
+        assert secret not in raw_backup
+    assert sorted(path.name for path in store.directory.iterdir()) == ["export.sqlite", "hub.sqlite", "instance.key"]

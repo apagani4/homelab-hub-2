@@ -38,11 +38,48 @@ function Drawer({ title, close, children }: {title: string; close: () => void; c
   </dialog>;
 }
 
-function EntryForm({existing, kinds, nodes, save, cancel, back, finish, busy}: {
+type DockerContainer = { id: string; name: string; image: string; state: string; status: string; tracked: boolean };
+
+function DockerPicker({configured, pick}: {configured?: boolean; pick: (name: string) => void}) {
+  const [containers, setContainers] = useState<DockerContainer[]>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  async function load() {
+    setLoading(true);
+    setError('');
+    setContainers(undefined);
+    try { setContainers(await request<DockerContainer[]>('/docker/containers')); }
+    catch (err) { setError((err as Error).message); }
+    finally { setLoading(false); }
+  }
+  return <div className="docker-picker">
+    {configured === false ? <small>Docker socket proxy is not configured. You can enter a name or ID manually.</small> : <>
+      <button type="button" disabled={loading} onClick={() => void load()}>Load from Docker</button>
+      {loading && <small role="status">Loading containers…</small>}
+      {error && <small role="alert" className="error">{error}. You can still enter a name or ID manually.</small>}
+      {containers?.length === 0 && <small role="status">The proxy returned no usable containers.</small>}
+      {!!containers?.length && <label>Discovered containers
+        <select value="" onChange={event => {
+          const container = containers.find(item => item.id === event.target.value);
+          if (container && !container.tracked) pick(container.name);
+        }}>
+          <option value="">Choose a container</option>
+          {containers.map(item => <option key={item.id} value={item.id} disabled={item.tracked}>
+            {item.name} · {item.state}{item.tracked ? ' · Already monitored' : ''}
+          </option>)}
+        </select>
+      </label>}
+    </>}
+  </div>;
+}
+
+function EntryForm({existing, kinds, nodes, save, cancel, back, finish, busy, docker}: {
   existing?: Entry; kinds: Kind[]; nodes: Entry[]; save: (entry: Config, check: boolean) => void;
-  cancel?: () => void; back?: () => void; finish?: () => void; busy: boolean;
+  cancel?: () => void; back?: () => void; finish?: () => void; busy: boolean; docker?: boolean;
 }) {
   const [kind, setKind] = useState(existing?.kind ?? kinds[0]);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const targetInput = useRef<HTMLInputElement>(null);
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -59,11 +96,18 @@ function EntryForm({existing, kinds, nodes, save, cancel, back, finish, busy}: {
   return <form onSubmit={submit} className="form">
     <fieldset disabled={busy}>
       {kinds.length > 1 && <label>Check type<select value={kind} onChange={event => setKind(event.target.value as Kind)}>{kinds.map(item => <option value={item} key={item}>{labels[item]}</option>)}</select></label>}
-      <label>Name<input name="name" required maxLength={100} defaultValue={existing?.name} /></label>
+      <label>Name<input ref={nameInput} name="name" required maxLength={100} defaultValue={existing?.name} /></label>
       {kind !== 'node' && <label key={kind}>{({http: 'Probe URL', tcp: 'Hostname or IP address', docker: 'Container name or ID', ai: 'Base URL ending in /v1'})[kind]}
-        <input name="target" required maxLength={2048} type={kind === 'http' || kind === 'ai' ? 'url' : 'text'} defaultValue={existing?.target}/>
+        <input ref={targetInput} name="target" required maxLength={2048} type={kind === 'http' || kind === 'ai' ? 'url' : 'text'} defaultValue={existing?.target}/>
         {kind === 'http' && <small>In Docker, http://localhost:&lt;port&gt; reaches the hub container itself. Use a host name the container can reach to probe the host.</small>}
       </label>}
+      {kind === 'docker' && !existing && <DockerPicker configured={docker} pick={name => {
+        if (targetInput.current) {
+          targetInput.current.value = name;
+          targetInput.current.focus();
+        }
+        if (nameInput.current && !nameInput.current.value.trim()) nameInput.current.value = name.slice(0, 100);
+      }}/>}
       {kind === 'tcp' && <label>TCP port<input name="port" type="number" min="1" max="65535" required defaultValue={existing?.port ?? 443}/></label>}
       {kind === 'ai' && <>
         <label>{existing?.has_token ? 'Replace bearer token' : 'Bearer token (optional)'}<input name="secret" type="password" autoComplete="new-password" maxLength={4096}/></label>
@@ -278,7 +322,7 @@ function App() {
         </div>
       </> : <>
         <div className="page-title"><div><h1>{pages[page].title}</h1><p className="muted">{pages[page].subtitle}</p></div>
-          {pages[page].kinds && (page !== 'containers' || docker) &&
+          {pages[page].kinds &&
             <button className="primary" onClick={() => add(pages[page].kinds!)}>{pages[page].action}</button>}
         </div>
         {!selected && !editor && errorLine}
@@ -288,7 +332,7 @@ function App() {
             <Inventory key={page} page={page} entries={entries} docker={docker} open={open}/>}
       </>}
       {csrf && editor && <Drawer title={editor.entry ? 'Edit entry' : `Add ${editor.kinds[0] === 'node' ? 'remote node' : editor.kinds[0] === 'ai' ? 'endpoint' : editor.kinds[0] === 'docker' ? 'container check' : 'service'}`} close={close}>
-        <EntryForm existing={editor.entry} kinds={editor.kinds} nodes={nodes} busy={busy}
+        <EntryForm existing={editor.entry} kinds={editor.kinds} nodes={nodes} busy={busy} docker={docker}
           save={(config, check) => void action(() => save(config, check, editor.entry))}/>
         {errorLine}
       </Drawer>}

@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -72,15 +73,19 @@ class Store:
                   json.dumps(reading) if reading is not None else None, row["id"], row["revision"]))
 
     def export(self, path):
-        with self.open(path) as target, self.open() as source:
-            source.backup(target)
-            target.execute("PRAGMA journal_mode=DELETE")
-            target.execute("PRAGMA secure_delete=ON")
-            target.execute("DELETE FROM sessions")
-            target.execute("DELETE FROM tokens")
-            target.execute("UPDATE entries SET secret=NULL")
-        with self.open(path) as target:
-            target.execute("VACUUM")
+        with tempfile.TemporaryDirectory(dir=self.directory) as workdir:
+            snapshot = Path(workdir) / "snapshot.sqlite"
+            with self.open(snapshot) as target, self.open() as source:
+                source.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE")
+                target.execute("PRAGMA secure_delete=ON")
+                target.execute("PRAGMA temp_store=MEMORY")
+                target.execute("DELETE FROM sessions")
+                target.execute("DELETE FROM tokens")
+                target.execute("UPDATE entries SET secret=NULL")
+                target.commit()
+                # Keep the rebuilt database on disk and any transient SQLite work in memory.
+                target.execute("VACUUM INTO ?", (str(path.resolve()),))
 
     def restore(self, path, validate_entry):
         with self.open(path, immutable=True) as source, self.open() as target:

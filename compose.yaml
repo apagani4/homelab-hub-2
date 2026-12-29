@@ -1,6 +1,6 @@
 services:
   hub:
-    image: homelab-hub-2:0.1
+    image: homelab-hub-2:0.1.1
     build: .
     ports:
       - "${HUB_BIND:-127.0.0.1}:${HUB_PORT:-8080}:8080"
